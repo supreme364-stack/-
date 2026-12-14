@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>지렁이 공피하기</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0f1020;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    min-height: 100vh; font-family: "Segoe UI", "Malgun Gothic", sans-serif; color: #fff;
+    user-select: none; overflow: hidden;
+  }
+  #wrap { position: relative; }
+  canvas { background: #142018; border-radius: 12px; display: block; box-shadow: 0 0 30px #0008; touch-action: none; }
+  #hud { display: flex; justify-content: space-between; width: 100%; padding: 8px 4px; font-size: 17px; }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: #000b; border-radius: 12px; text-align: center; gap: 14px; padding: 20px;
+  }
+  #overlay h1 { font-size: 40px; color: #7dff8a; }
+  #overlay p { font-size: 16px; color: #ccd; line-height: 1.7; }
+  .food { color: #5ce1ff; } .bad { color: #ff5c7a; } .gold { color: #ffd84d; }
+  button {
+    font-size: 20px; padding: 10px 32px; border: none; border-radius: 999px; cursor: pointer;
+    background: #7dff8a; color: #123; font-weight: bold;
+  }
+  button:hover { background: #a6ffb0; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud"><span id="score">점수: 0</span><span id="len">길이: 5</span><span id="best">최고: 0</span></div>
+  <canvas id="game" width="480" height="640"></canvas>
+  <div id="overlay">
+    <h1>지렁이 공피하기</h1>
+    <p id="msg">
+      지렁이는 시간이 지날수록 <b>저절로 길어지고 굵어져요</b><br>
+      <span class="food">● 파란 공</span>을 먹으면 몸이 줄어들어요 (+10점)<br>
+      <span class="gold">★ 별</span>을 먹으면 몸이 크게 줄어들어요 (+30점)<br>
+      <span class="bad">● 빨간 공</span>이 몸 어디에든 닿으면 게임 오버!<br>
+      ← ↑ → ↓ / WASD 또는 마우스·터치로 이동
+    </p>
+    <button id="startBtn">시작</button>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const scoreEl = document.getElementById('score');
+const lenEl = document.getElementById('len');
+const bestEl = document.getElementById('best');
+const overlay = document.getElementById('overlay');
+const msg = document.getElementById('msg');
+const startBtn = document.getElementById('startBtn');
+
+// 저장소가 막힌 환경(미리보기 등)에서도 게임이 멈추지 않도록 보호
+function loadBest() { try { return Number(localStorage.getItem('wormDodgeBest') || 0); } catch (e) { return 0; } }
+function saveBest(v) { try { localStorage.setItem('wormDodgeBest', v); } catch (e) {} }
+let best = loadBest();
+bestEl.textContent = '최고: ' + best;
+
+const START_LEN = 5, SPEED = 220;
+let worm, hazards, foods, stars, particles, score, time, eaten;
+let hazardTimer, foodTimer, starTimer, growTimer, running, lastT;
+let keys = {}, pointer = null;
+
+// 몸 굵기: 길이가 길수록 굵어짐 (최대치 있음)
+function radius() { return Math.min(8 + (worm.length - START_LEN) * 0.22, 22); }
+function gap() { return radius() * 0.9; }
+
+function reset() {
+  worm = [];
+  for (let i = 0; i < START_LEN; i++) worm.push({ x: W / 2, y: H - 120 + i * 10 });
+  hazards = []; foods = []; stars = []; particles = [];
+  score = 0; time = 0; eaten = 0;
+  hazardTimer = 0.5; foodTimer = 0; starTimer = 8; growTimer = 1;
+  pointer = null;
+  for (let i = 0; i < 3; i++) spawnFood();
+}
+
+function spawnFood() {
+  foods.push({ x: 30 + Math.random() * (W - 60), y: 60 + Math.random() * (H - 120), r: 7, t: Math.random() * 6 });
+}
+
+// 빨간 공: 위쪽뿐 아니라 왼쪽·오른쪽에서도 날아옴
+function spawnHazard() {
+  const level = 1 + time / 20;
+  const r = 9 + Math.random() * 12;
+  const speed = 130 + Math.random() * 90 * level;
+  const side = time > 5 ? Math.floor(Math.random() * 3) : 0;
+  if (side === 0) {
+    hazards.push({ x: r + Math.random() * (W - 2 * r), y: -r, r,
+      vx: (Math.random() - 0.5) * 80 * Math.min(level, 3), vy: speed });
+  } else {
+    const fromLeft = side === 1;
+    hazards.push({ x: fromLeft ? -r : W + r, y: 40 + Math.random() * (H - 80), r,
+      vx: (fromLeft ? 1 : -1) * speed, vy: (Math.random() - 0.5) * 80, side: true });
+  }
+}
+
+function burst(x, y, color, n = 18) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = 50 + Math.random() * 180;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.6, color });
+  }
+}
+
+function grow(n) { const t = worm[worm.length - 1]; for (let i = 0; i < n; i++) worm.push({ x: t.x, y: t.y }); }
+function shrink(n) { worm.length = Math.max(START_LEN, worm.length - n); }
+
+function update(dt) {
+  time += dt;
+  score += dt * 5;
+  const head = worm[0];
+
+  // 머리 이동
+  let dx = 0, dy = 0;
+  if (keys['ArrowLeft'] || keys['a'] || keys['A']) dx -= 1;
+  if (keys['ArrowRight'] || keys['d'] || keys['D']) dx += 1;
+  if (keys['ArrowUp'] || keys['w'] || keys['W']) dy -= 1;
+  if (keys['ArrowDown'] || keys['s'] || keys['S']) dy += 1;
+  if (dx || dy) {
+    pointer = null;
+    const l = Math.hypot(dx, dy);
+    head.x += dx / l * SPEED * dt; head.y += dy / l * SPEED * dt;
+  } else if (pointer) {
+    const px = pointer.x - head.x, py = pointer.y - head.y, d = Math.hypot(px, py);
+    if (d > 2) { const step = Math.min(d, SPEED * 1.2 * dt); head.x += px / d * step; head.y += py / d * step; }
+  }
+  const r = radius();
+  head.x = Math.max(r, Math.min(W - r, head.x));
+  head.y = Math.max(r, Math.min(H - r, head.y));
+
+  // 몸통: 앞 마디를 일정 간격으로 따라감
+  const g = gap();
+  for (let i = 1; i < worm.length; i++) {
+    const a = worm[i - 1], b = worm[i];
+    const ddx = b.x - a.x, ddy = b.y - a.y, d = Math.hypot(ddx, ddy);
+    if (d > g) { b.x = a.x + ddx / d * g; b.y = a.y + ddy / d * g; }
+  }
+
+  // 자동 성장: 시간이 지날수록 더 빨리 자람
+  growTimer -= dt;
+  if (growTimer <= 0) { grow(1); growTimer = Math.max(0.35, 1.0 - time * 0.008); }
+
+  // 생성
+  hazardTimer -= dt;
+  if (hazardTimer <= 0) { spawnHazard(); hazardTimer = Math.max(0.15, 0.5 - time * 0.006); }
+  foodTimer -= dt;
+  if (foodTimer <= 0 && foods.length < 6) { spawnFood(); foodTimer = 1.5; }
+  starTimer -= dt;
+  if (starTimer <= 0) {
+    stars.push({ x: 30 + Math.random() * (W - 60), y: 60 + Math.random() * (H - 120), r: 11, rot: 0, life: 6 });
+    starTimer = 9 + Math.random() * 5;
+  }
+
+  // 먹이 먹기
+  for (const f of foods) {
+    f.t += dt;
+    if (Math.hypot(f.x - head.x, f.y - head.y) < f.r + r) {
+      f.got = true; eaten++; score += 10; shrink(4); burst(f.x, f.y, '#5ce1ff', 12);
+    }
+  }
+  foods = foods.filter(f => !f.got);
+
+  for (const s of stars) {
+    s.rot += dt * 3; s.life -= dt;
+    if (Math.hypot(s.x - head.x, s.y - head.y) < s.r + r) {
+      s.got = true; score += 30; shrink(12); burst(s.x, s.y, '#ffd84d', 25);
+    }
+  }
+  stars = stars.filter(s => !s.got && s.life > 0);
+
+  // 빨간 공: 몸 어디든 닿으면 끝
+  for (const h of hazards) {
+    h.x += h.vx * dt; h.y += h.vy * dt;
+    if (!h.side && (h.x < h.r || h.x > W - h.r)) h.vx *= -1;
+    for (const seg of worm) {
+      if (Math.hypot(h.x - seg.x, h.y - seg.y) < h.r + r - 3) { gameOver(seg); return; }
+    }
+  }
+  hazards = hazards.filter(h => h.y - h.r < H && h.x > -60 && h.x < W + 60);
+
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+
+  scoreEl.textContent = '점수: ' + Math.floor(score);
+  lenEl.textContent = '길이: ' + worm.length;
+}
+
+function drawStar(x, y, r, rot, alpha) {
+  ctx.save(); ctx.globalAlpha = alpha; ctx.translate(x, y); ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 ? r * 0.45 : r, a = i * Math.PI / 5 - Math.PI / 2;
+    ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fillStyle = '#ffd84d'; ctx.shadowColor = '#ffd84d'; ctx.shadowBlur = 15; ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  for (const f of foods) {
+    const pr = f.r + Math.sin(f.t * 5) * 1.5;
+    ctx.beginPath(); ctx.arc(f.x, f.y, pr, 0, Math.PI * 2);
+    ctx.fillStyle = '#5ce1ff'; ctx.shadowColor = '#5ce1ff'; ctx.shadowBlur = 14; ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+  for (const s of stars) drawStar(s.x, s.y, s.r, s.rot, s.life < 1.5 ? (Math.sin(s.life * 20) > 0 ? 1 : 0.3) : 1);
+
+  // 지렁이 (꼬리부터 그려서 머리가 위에)
+  const r = radius();
+  for (let i = worm.length - 1; i >= 0; i--) {
+    const s = worm[i];
+    ctx.beginPath(); ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = i % 2 ? '#e88fb0' : '#f4a9c4';
+    if (i === 0) ctx.fillStyle = '#ffc0d6';
+    ctx.fill();
+  }
+  // 눈
+  const h = worm[0], n = worm[1] || { x: h.x, y: h.y + 1 };
+  let ang = Math.atan2(h.y - n.y, h.x - n.x);
+  for (const side of [-1, 1]) {
+    const ex = h.x + Math.cos(ang) * r * 0.35 + Math.cos(ang + Math.PI / 2) * side * r * 0.45;
+    const ey = h.y + Math.sin(ang) * r * 0.35 + Math.sin(ang + Math.PI / 2) * side * r * 0.45;
+    ctx.beginPath(); ctx.arc(ex, ey, r * 0.28, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill();
+    ctx.beginPath(); ctx.arc(ex + Math.cos(ang) * r * 0.1, ey + Math.sin(ang) * r * 0.1, r * 0.14, 0, Math.PI * 2);
+    ctx.fillStyle = '#222'; ctx.fill();
+  }
+
+  for (const hz of hazards) {
+    ctx.beginPath(); ctx.arc(hz.x, hz.y, hz.r, 0, Math.PI * 2);
+    ctx.fillStyle = '#ff5c7a'; ctx.shadowColor = '#ff5c7a'; ctx.shadowBlur = 12; ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / 0.6);
+    ctx.fillStyle = p.color; ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function loop(t) {
+  if (!running) return;
+  const dt = Math.min(0.05, (t - lastT) / 1000);
+  lastT = t;
+  update(dt);
+  draw();
+  if (running) requestAnimationFrame(loop);
+}
+
+function start() {
+  reset();
+  overlay.classList.add('hidden');
+  running = true;
+  lastT = performance.now();
+  requestAnimationFrame(loop);
+}
+
+function gameOver(seg) {
+  running = false;
+  burst(seg.x, seg.y, '#ffffff', 40);
+  draw();
+  const s = Math.floor(score);
+  let newBest = false;
+  if (s > best) { best = s; saveBest(best); newBest = true; }
+  bestEl.textContent = '최고: ' + best;
+  overlay.querySelector('h1').textContent = '게임 오버';
+  msg.innerHTML = `점수: <b>${s}</b>${newBest ? '<br>🎉 신기록!' : ''}<br>최종 길이: ${worm.length} · 먹은 공: ${eaten}개<br>버틴 시간: ${time.toFixed(1)}초`;
+  startBtn.textContent = '다시 하기';
+  overlay.classList.remove('hidden');
+}
+
+startBtn.addEventListener('click', start);
+addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if ((e.key === ' ' || e.key === 'Enter') && !running) start();
+  if (e.key.startsWith('Arrow')) e.preventDefault();
+});
+addEventListener('keyup', e => { keys[e.key] = false; });
+
+function setPointer(cx, cy) {
+  const rect = canvas.getBoundingClientRect();
+  pointer = { x: (cx - rect.left) * (W / rect.width), y: (cy - rect.top) * (H / rect.height) };
+}
+canvas.addEventListener('mousemove', e => setPointer(e.clientX, e.clientY));
+canvas.addEventListener('touchstart', e => { setPointer(e.touches[0].clientX, e.touches[0].clientY); e.preventDefault(); }, { passive: false });
+canvas.addEventListener('touchmove', e => { setPointer(e.touches[0].clientX, e.touches[0].clientY); e.preventDefault(); }, { passive: false });
+
+function fit() {
+  const scale = Math.min(1, (innerHeight - 60) / H, (innerWidth - 20) / W);
+  canvas.style.width = W * scale + 'px';
+  canvas.style.height = H * scale + 'px';
+  document.getElementById('hud').style.width = W * scale + 'px';
+}
+addEventListener('resize', fit); fit();
+
+reset(); draw();
+</script>
+</body>
+</html>
